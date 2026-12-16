@@ -1,0 +1,163 @@
+#!/usr/bin/env php
+<?php
+
+/*
+ * Runs `api-types:generate` against a Laravel project without adding this package
+ * to the project's composer.json, e.g. through cpx or a global Composer install:
+ *
+ *   cpx rippera/laravel-api-types [--project=path] [--path=...] [--enum-style=...] [--check]
+ *
+ * The project's own autoloader and Laravel version are used. From this package's
+ * installation only its own classes (ApiTypes\) and nikic/php-parser are loaded,
+ * the latter only when the project does not already have it.
+ */
+
+declare(strict_types=1);
+
+const API_TYPES_EXIT_FAILURE = 1;
+
+function apiTypesFail(string $message): never
+{
+    fwrite(STDERR, "\033[31m{$message}\033[0m\n");
+    exit(API_TYPES_EXIT_FAILURE);
+}
+
+/** The nearest directory, from $dir upwards, that looks like a Laravel project. */
+function apiTypesFindProject(string $dir): ?string
+{
+    while (true) {
+        if (is_file("{$dir}/artisan") && is_file("{$dir}/bootstrap/app.php")) {
+            return $dir;
+        }
+
+        $parent = dirname($dir);
+
+        if ($parent === $dir) {
+            return null;
+        }
+
+        $dir = $parent;
+    }
+}
+
+/** This package's own vendor directory (cpx / global install, or a local clone). */
+function apiTypesOwnVendorDir(): ?string
+{
+    $candidates = [];
+
+    // Set by Composer's vendor/bin proxy (Composer 2.2+).
+    if (isset($GLOBALS['_composer_autoload_path'])) {
+        $candidates[] = dirname((string) $GLOBALS['_composer_autoload_path']);
+    }
+
+    $candidates[] = dirname(__DIR__, 3);        // <vendor>/rippera/laravel-api-types/bin
+    $candidates[] = dirname(__DIR__).'/vendor'; // a clone of this repository
+
+    foreach ($candidates as $dir) {
+        if (is_file("{$dir}/autoload.php")) {
+            return $dir;
+        }
+    }
+
+    return null;
+}
+
+function apiTypesPsr4(string $prefix, string $dir): void
+{
+    spl_autoload_register(static function (string $class) use ($prefix, $dir): void {
+        if (str_starts_with($class, $prefix)) {
+            $file = $dir.'/'.str_replace('\\', '/', substr($class, strlen($prefix))).'.php';
+
+            if (is_file($file)) {
+                require $file;
+            }
+        }
+    });
+}
+
+// ---- Arguments ---------------------------------------------------------------
+
+$args = array_slice($argv, 1);
+$projectOption = null;
+
+foreach ($args as $i => $arg) {
+    if (str_starts_with($arg, '--project=')) {
+        $projectOption = substr($arg, strlen('--project='));
+        unset($args[$i]);
+    }
+}
+
+// ---- Locate the Laravel project ----------------------------------------------
+
+$start = $projectOption !== null ? realpath($projectOption) : getcwd();
+
+if ($start === false || $start === null || ! is_dir($start)) {
+    apiTypesFail('Directory not found: '.($projectOption ?? '(current directory)'));
+}
+
+$root = apiTypesFindProject($start);
+
+if ($root === null) {
+    apiTypesFail("No Laravel project found in {$start} or its parent directories (looked for artisan and bootstrap/app.php).");
+}
+
+if (! is_file("{$root}/vendor/autoload.php")) {
+    apiTypesFail("{$root}/vendor/autoload.php is missing. Run `composer install` in the project first.");
+}
+
+// Run from the project root, like `php artisan`, so relative --path values match.
+chdir($root);
+
+// ---- Autoloading -------------------------------------------------------------
+
+// The project's autoloader comes first: its laravel/framework is the one that runs.
+require "{$root}/vendor/autoload.php";
+
+if (! class_exists(Illuminate\Foundation\Application::class)) {
+    apiTypesFail('laravel/framework is not installed in this project.');
+}
+
+if (version_compare(Illuminate\Foundation\Application::VERSION, '10.0.0', '<')) {
+    apiTypesFail('laravel-api-types requires Laravel 10 or newer; this project uses '.Illuminate\Foundation\Application::VERSION.'.');
+}
+
+// This package's classes, unless the project already installs the package itself.
+if (! class_exists(ApiTypes\ApiTypesServiceProvider::class)) {
+    apiTypesPsr4('ApiTypes\\', dirname(__DIR__).'/src');
+}
+
+// nikic/php-parser ^5: the project's copy if it has one, otherwise ours.
+if (class_exists(PhpParser\ParserFactory::class)) {
+    if (! method_exists(PhpParser\ParserFactory::class, 'createForNewestSupportedVersion')) {
+        apiTypesFail('This project has nikic/php-parser 4.x installed; laravel-api-types needs 5.x.');
+    }
+} else {
+    $vendor = apiTypesOwnVendorDir();
+    $parser = $vendor !== null ? "{$vendor}/nikic/php-parser/lib/PhpParser" : null;
+
+    if ($parser === null || ! is_dir($parser)) {
+        apiTypesFail('nikic/php-parser could not be found. Reinstall rippera/laravel-api-types.');
+    }
+
+    apiTypesPsr4('PhpParser\\', $parser);
+}
+
+// ---- Boot the application and run the command --------------------------------
+
+/** @var Illuminate\Foundation\Application $app */
+$app = require "{$root}/bootstrap/app.php";
+
+/** @var Illuminate\Contracts\Console\Kernel $kernel */
+$kernel = $app->make(Illuminate\Contracts\Console\Kernel::class);
+$kernel->bootstrap();
+
+// Registered after bootstrap, before Artisan is created, so its command is picked up.
+// A no-op when the project already has the package installed.
+$app->register(ApiTypes\ApiTypesServiceProvider::class);
+
+$input = new Symfony\Component\Console\Input\ArgvInput(['artisan', 'api-types:generate', ...array_values($args)]);
+$status = $kernel->handle($input, new Symfony\Component\Console\Output\ConsoleOutput);
+
+$kernel->terminate($input, $status);
+
+exit($status);

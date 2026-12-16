@@ -23,6 +23,25 @@ php artisan vendor:publish --tag=api-types-config
 
 With Sail: `./vendor/bin/sail composer require ...` and `./vendor/bin/sail artisan api-types:generate`.
 
+### Without adding it to composer.json (cpx)
+
+The package also ships a standalone `api-types` binary. It boots the Laravel project in the current directory and runs the generator, so you can use it through [cpx](https://github.com/imliam/cpx) without touching the project's `composer.json` / `composer.lock`:
+
+```bash
+cd my-laravel-app
+cpx rippera/laravel-api-types                      # same as php artisan api-types:generate
+cpx rippera/laravel-api-types --path=frontend/src/api --enum-style=const
+cpx rippera/laravel-api-types --check
+cpx rippera/laravel-api-types:^0.2 --project=../my-laravel-app
+```
+
+A global Composer install works the same way: `composer global require rippera/laravel-api-types`, then run `api-types` inside the project.
+
+- The project is found by walking up from the current directory (or `--project=`) to the first folder with `artisan` and `bootstrap/app.php`. Relative paths such as `--path` are resolved from that folder, as with `php artisan`.
+- The project's own `vendor/` must be installed. Its Laravel version is the one that runs. Only this package's classes and, if the project doesn't already have it, `nikic/php-parser` are loaded from the cpx installation.
+- `vendor:publish` is not available in this mode. To change settings, copy [`config/api-types.php`](config/api-types.php) into the project's `config/` folder. It is picked up automatically, otherwise the defaults are used.
+- If the package is also installed in the project, the project's copy is used.
+
 ## What it generates
 
 | File           | Contents                                                                                                         |

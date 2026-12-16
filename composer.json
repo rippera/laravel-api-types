@@ -23,6 +23,9 @@
     "laravel/framework": "^10.0|^11.0|^12.0|^13.0",
     "nikic/php-parser": "^5.0"
   },
+  "bin": [
+    "bin/api-types"
+  ],
   "autoload": {
     "psr-4": {
       "ApiTypes\\": "src/"

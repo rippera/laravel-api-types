@@ -33,6 +33,9 @@ return [
         'model_namespaces' => ['App\\Models\\'],
     ],
 
+    // client.ts-ის გენერაცია: ტიპიზებული fetch wrapper — api('users.show', { params: { user: 5 } })
+    'client' => true,
+
     // TS ტიპი, როცა წესებიდან ტიპის დადგენა ვერ ხერხდება
     'fallback_type' => 'unknown',
 

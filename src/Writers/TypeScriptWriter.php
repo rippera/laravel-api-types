@@ -23,6 +23,7 @@ class TypeScriptWriter
         private readonly ResourceTypeBuilder $resources,
         private readonly EnumRegistry $enums,
         private readonly string $enumStyle = 'enum',
+        private readonly bool $client = true,
     ) {}
 
     /**
@@ -42,14 +43,23 @@ class TypeScriptWriter
         $enums = array_merge($enums, $this->mapper->usedEnums, $this->enums->all());
         ksort($enums);
 
-        return [
+        $files = [
             'enums.ts' => $this->renderEnums($enums),
             'requests.ts' => $requests,
             'resources.ts' => $resourcesTs,
             'endpoints.ts' => $endpointsTs,
-            'index.ts' => self::HEADER."export * from './enums';\nexport * from './requests';\n"
-                ."export * from './resources';\nexport * from './endpoints';\n",
         ];
+
+        if ($this->client) {
+            $files['client.ts'] = $this->renderClient();
+        }
+
+        $files['index.ts'] = self::HEADER.implode('', array_map(
+            fn (string $file) => "export * from './".basename($file, '.ts')."';\n",
+            array_keys($files),
+        ));
+
+        return $files;
     }
 
     private function renderEnums(array $enums): string
@@ -159,21 +169,287 @@ export type EndpointResponse<N extends EndpointName> = Endpoints[N]['response'];
 export const endpoints = {
 {$this->join($consts)}} as const satisfies Record<EndpointName, { methods: readonly HttpMethod[]; uri: string }>;
 
+TS
+            ."\n".$this->urlHelpers();
+    }
+
+    /** url() and the Laravel-style query serializer it shares with client.ts. */
+    private function urlHelpers(): string
+    {
+        return <<<'TS'
+/** Required when T has a required key, optional otherwise. */
+type UrlArgs<P, Q> = {} extends Q
+  ? {} extends P
+    ? [params?: P, query?: Q]
+    : [params: P, query?: Q]
+  : {} extends P
+    ? [params: P | undefined, query: Q]
+    : [params: P, query: Q];
+
 /**
- * Builds a URL for a named endpoint:  url('users.show', { user: 5 }) -> '/api/users/5'
+ * Builds a URL for a named endpoint:
+ *   url('users.show', { user: 5 })               -> '/api/users/5'
+ *   url('users.index', {}, { search: 'gio' })    -> '/api/users?search=gio'
  */
 export function url<N extends EndpointName>(
   name: N,
-  ...args: EndpointParams<N> extends Record<string, never> ? [] : [params: EndpointParams<N>]
+  ...args: UrlArgs<EndpointParams<N>, EndpointQuery<N>>
 ): string {
   const params = (args[0] ?? {}) as Record<string, string | number | undefined>;
 
-  const path = endpoints[name].uri.replace(/\{(\w+)\??\}/g, (_, key: string) => {
+  const { uri } = (endpoints as Record<string, { uri: string }>)[name];
+  const path = uri.replace(/\{(\w+)\??\}/g, (_: string, key: string) => {
     const value = params[key];
     return value === undefined ? '' : encodeURIComponent(String(value));
   });
 
-  return path.replace(/\/+$/, '') || '/';
+  const search = queryString(args[1]);
+
+  return (path.replace(/\/+$/, '') || '/') + (search === '' ? '' : `?${search}`);
+}
+
+/** Serializes a query object the way Laravel reads it: a[0]=1&a[b]=2, booleans as 1 / 0. */
+export function queryString(query: unknown): string {
+  const search = new URLSearchParams();
+  appendLaravelParams(search, query);
+  return search.toString();
+}
+
+/** Appends nested values in Laravel's bracket notation (used for query strings and FormData). */
+export function appendLaravelParams(target: URLSearchParams | FormData, value: unknown, key = ''): void {
+  if (value === undefined) return;
+  if (value === null) {
+    if (key !== '') target.append(key, '');
+  } else if (value instanceof Blob) {
+    (target as FormData).append(key, value);
+  } else if (value instanceof Date) {
+    target.append(key, value.toISOString());
+  } else if (Array.isArray(value)) {
+    value.forEach((item, i) => appendLaravelParams(target, item, `${key}[${i}]`));
+  } else if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) appendLaravelParams(target, v, key === '' ? k : `${key}[${k}]`);
+  } else if (key !== '') {
+    target.append(key, typeof value === 'boolean' ? (value ? '1' : '0') : String(value));
+  }
+}
+
+TS;
+    }
+
+    /** A typed fetch() wrapper around the generated endpoints. */
+    private function renderClient(): string
+    {
+        return self::HEADER.<<<'TS'
+import { appendLaravelParams, endpoints, url } from './endpoints';
+import type {
+  EndpointBody,
+  EndpointName,
+  EndpointParams,
+  EndpointQuery,
+  EndpointResponse,
+  Endpoints,
+} from './endpoints';
+
+/** Header values; null / undefined removes the header (also one set by an earlier layer). */
+export type ApiHeaders = Record<string, string | null | undefined>;
+
+/** Static headers, or a (sync / async) function evaluated before every request. */
+export type ApiHeadersResolver = ApiHeaders | (() => ApiHeaders | Promise<ApiHeaders>);
+
+export interface ApiErrorContext {
+  name: EndpointName;
+  method: string;
+  url: string;
+}
+
+export interface ApiConfig {
+  /** Prepended to every URL, e.g. 'https://api.example.com'. */
+  baseUrl: string;
+  /**
+   * Headers sent with every request, on top of Accept: application/json and X-Requested-With.
+   * Pass a function for values that change: () => ({ Authorization: `Bearer ${token}` }).
+   */
+  headers: ApiHeadersResolver;
+  /** Default fetch() options (credentials, mode, cache, ...). */
+  init: RequestInit;
+  /** Send the XSRF-TOKEN cookie back as an X-XSRF-TOKEN header (Sanctum SPA auth). */
+  xsrf: boolean;
+  /** A custom fetch implementation. Defaults to the global fetch. */
+  fetch?: typeof fetch;
+  /**
+   * Called with every ApiError before it is thrown, e.g. to log out on 401.
+   * The error is still thrown afterwards; throw something else here to replace it.
+   */
+  onError?: (error: ApiError, context: ApiErrorContext) => void | Promise<void>;
+}
+
+const DEFAULT_HEADERS: ApiHeaders = { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' };
+
+export const apiConfig: ApiConfig = {
+  baseUrl: '',
+  headers: {},
+  init: { credentials: 'same-origin' },
+  xsrf: true,
+};
+
+/** Change the client defaults. Every given option replaces the current one. */
+export function configureApi(config: Partial<ApiConfig>): void {
+  Object.assign(apiConfig, config);
+}
+
+/** Laravel's 422 response body. */
+export interface ValidationErrorBody {
+  message: string;
+  errors: Record<string, string[]>;
+}
+
+/** Thrown for every non-2xx response. */
+export class ApiError<T = unknown> extends Error {
+  readonly status: number;
+  readonly data: T;
+  readonly response: Response;
+
+  constructor(status: number, data: T, response: Response) {
+    const message = (data as { message?: unknown } | null | undefined)?.message;
+    super(typeof message === 'string' && message !== '' ? message : `Request failed with status ${status}`);
+    this.name = 'ApiError';
+    this.status = status;
+    this.data = data;
+    this.response = response;
+  }
+
+  isValidationError(): this is ApiError<ValidationErrorBody> {
+    return this.status === 422;
+  }
+}
+
+/** Required when T has a required key, optional when T is all-optional, forbidden when T is never. */
+type Field<K extends string, T> = [T] extends [never]
+  ? { [P in K]?: never }
+  : {} extends T
+    ? { [P in K]?: T }
+    : { [P in K]: T };
+
+export type ApiOptions<N extends EndpointName> = Field<'params', EndpointParams<N>> &
+  Field<'query', EndpointQuery<N>> &
+  Field<'body', EndpointBody<N>> & {
+    /** For routes that accept several methods (PUT | PATCH). Defaults to the first one. */
+    method?: Endpoints[N]['method'];
+    /** Merged over the configured headers; null removes one, e.g. { Authorization: null }. */
+    headers?: ApiHeaders;
+    signal?: AbortSignal;
+    /** Extra fetch() options for this request. */
+    init?: RequestInit;
+  };
+
+type ApiArgs<N extends EndpointName> = {} extends ApiOptions<N>
+  ? [options?: ApiOptions<N>]
+  : [options: ApiOptions<N>];
+
+type RouteDefinition = { methods: readonly string[]; uri: string };
+
+interface LooseOptions {
+  params?: Record<string, string | number | undefined>;
+  query?: unknown;
+  body?: unknown;
+  method?: string;
+  headers?: ApiHeaders;
+  signal?: AbortSignal;
+  init?: RequestInit;
+}
+
+/**
+ * Calls a named endpoint and returns its typed response:
+ *   const user = await api('users.show', { params: { user: 5 } });
+ *
+ * Bodies are sent as JSON, or as multipart FormData when they contain a File / Blob
+ * (PUT / PATCH / DELETE are then spoofed through POST + _method, as Laravel expects).
+ * Throws ApiError for non-2xx responses (after calling apiConfig.onError).
+ */
+export async function api<N extends EndpointName>(name: N, ...args: ApiArgs<N>): Promise<EndpointResponse<N>> {
+  const options = (args[0] ?? {}) as LooseOptions;
+  const route = (endpoints as Record<string, RouteDefinition | undefined>)[name];
+  if (route === undefined) throw new Error(`Unknown endpoint [${name}]`);
+  let method = (options.method ?? route.methods[0] ?? 'GET').toUpperCase();
+
+  const path = (url as (name: string, params?: unknown, query?: unknown) => string)(name, options.params, options.query);
+
+  const configured = typeof apiConfig.headers === 'function' ? await apiConfig.headers() : apiConfig.headers;
+  const headers = mergeHeaders(DEFAULT_HEADERS, configured, options.headers);
+  let body: BodyInit | undefined;
+
+  if (options.body !== undefined && method !== 'GET' && method !== 'HEAD') {
+    if (options.body instanceof FormData || hasBlob(options.body)) {
+      const form = options.body instanceof FormData ? options.body : new FormData();
+      if (form !== options.body) appendLaravelParams(form, options.body);
+      if (method !== 'POST') {
+        form.set('_method', method);
+        method = 'POST';
+      }
+      body = form;
+    } else {
+      body = JSON.stringify(options.body);
+      if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+    }
+  }
+
+  const token = apiConfig.xsrf && method !== 'GET' ? xsrfToken() : undefined;
+  if (token !== undefined && !headers.has('X-XSRF-TOKEN')) headers.set('X-XSRF-TOKEN', token);
+
+  const doFetch = apiConfig.fetch ?? fetch;
+  const fullUrl = apiConfig.baseUrl + path;
+  const response = await doFetch(fullUrl, {
+    ...apiConfig.init,
+    ...options.init,
+    method,
+    headers,
+    body,
+    signal: options.signal ?? options.init?.signal,
+  });
+
+  const data = await parseBody(response);
+  if (!response.ok) {
+    const error = new ApiError(response.status, data, response);
+    await apiConfig.onError?.(error, { name, method, url: fullUrl });
+    throw error;
+  }
+
+  return data as EndpointResponse<N>;
+}
+
+/** Later layers win; header names are case-insensitive; null / undefined deletes. */
+function mergeHeaders(...layers: (ApiHeaders | undefined)[]): Headers {
+  const headers = new Headers();
+  for (const layer of layers) {
+    for (const [key, value] of Object.entries(layer ?? {})) {
+      if (value === null || value === undefined) headers.delete(key);
+      else headers.set(key, value);
+    }
+  }
+  return headers;
+}
+
+function hasBlob(value: unknown): boolean {
+  if (value instanceof Blob) return true;
+  if (value === null || typeof value !== 'object' || value instanceof Date) return false;
+  return Object.values(value).some(hasBlob);
+}
+
+function xsrfToken(): string | undefined {
+  const cookie = (globalThis as { document?: { cookie?: string } }).document?.cookie ?? '';
+  const match = cookie.match(/(?:^|;\s*)XSRF-TOKEN=([^;]*)/);
+  return match ? decodeURIComponent(match[1]) : undefined;
+}
+
+async function parseBody(response: Response): Promise<unknown> {
+  const text = await response.text();
+  if (text === '') return undefined;
+  if (!(response.headers.get('Content-Type') ?? '').includes('json')) return text;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
 }
 
 TS;

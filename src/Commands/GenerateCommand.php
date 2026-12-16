@@ -51,7 +51,7 @@ class GenerateCommand extends Command
         $enums = new EnumRegistry;
         $resources = new ResourceTypeBuilder(new ModelInspector($enums, $config), $enums, $config);
 
-        $output = (new TypeScriptWriter(new TypeMapper($config), $resources, $enums, $style))->write(
+        $output = (new TypeScriptWriter(new TypeMapper($config), $resources, $enums, $style, (bool) ($config['client'] ?? true)))->write(
             $endpoints,
             (new EnumDiscoverer)->discover($config['enums']['paths'] ?? []),
         );
